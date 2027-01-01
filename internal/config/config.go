@@ -15,7 +15,32 @@ type Config struct {
 	Tasks                    []Task          `json:"tasks"`
 	EnableLogFile            bool            `json:"enable_log_file"`
 	LogFilePath              string          `json:"log_file_path,omitempty"`
+
+	// --- メモリ安全・観測性 (P2/P3) ---
+	// 未設定時の既定値は loader.go で解決する。
+	// MemoryLimitMB は Go のソフトメモリ上限 (debug.SetMemoryLimit)。0 で無効。
+	MemoryLimitMB int `json:"memory_limit_mb"`
+	// WatchdogIntervalSeconds は自己監視 (ウォッチドッグ) の確認間隔。
+	WatchdogIntervalSeconds int `json:"watchdog_interval_seconds"`
+	// WatchdogWorkingSetLimitMB はプロセスのワーキングセット上限。0 で当該チェック無効。
+	WatchdogWorkingSetLimitMB int `json:"watchdog_working_set_limit_mb"`
+	// WatchdogHeapAllocLimitMB は Go ヒープ (HeapAlloc) 上限。0 で当該チェック無効。
+	WatchdogHeapAllocLimitMB int `json:"watchdog_heap_alloc_limit_mb"`
+	// MetricsLogPath は観測ログ (enable_log_file と独立) の出力先。
+	MetricsLogPath string `json:"metrics_log_path"`
+	// MetricsLogMaxKB は観測ログ 1 ファイルのサイズ上限 (KB)。超えたら .1 へローテーションする。
+	MetricsLogMaxKB int `json:"metrics_log_max_kb"`
 }
+
+// 既定値 (P2/P3)。
+const (
+	DefaultMemoryLimitMB             = 512
+	DefaultWatchdogIntervalSeconds   = 60
+	DefaultWatchdogWorkingSetLimitMB = 2048
+	DefaultWatchdogHeapAllocLimitMB  = 1024
+	DefaultMetricsLogPath            = "giba_metrics.log"
+	DefaultMetricsLogMaxKB           = 1024
+)
 
 // NetworkSettings は、HTTPリクエストに関するグローバルな設定を保持します。
 type NetworkSettings struct {

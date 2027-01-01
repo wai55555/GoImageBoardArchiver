@@ -51,8 +51,12 @@ type AppStatus struct {
 	IsWatching   bool          // 監視モードが有効かどうか
 	IsRunning    bool          // いずれかのタスクが実行中かどうか
 	IsPaused     bool          // アプリケーションが一時停止中かどうか
-	HasError     bool          // 致命的なエラーが発生しているかどうか
+	HasError     bool          // エラーが発生しているかどうか
 	ConfigLoaded bool          // 設定ファイルが正常に読み込まれているか
+	// Fatal はプロセス停止を伴う致命的エラー (メモリ上限ウォッチドッグなど) を表す。
+	// HasError は設定再読込失敗など継続可能なエラーでも立つため、
+	// トレイの「エラー」固定表示はこのフラグだけで判定する。
+	Fatal bool
 }
 
 // SessionStats はセッション統計情報を管理します。

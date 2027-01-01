@@ -2,18 +2,24 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"GoImageBoardArchiver/internal/config"
 	"GoImageBoardArchiver/internal/core"
+	"GoImageBoardArchiver/internal/instance"
+	"GoImageBoardArchiver/internal/observe"
 	"GoImageBoardArchiver/internal/systray"
 )
 
@@ -63,6 +69,43 @@ func main() {
 	}
 	setupLogger(cfg)
 
+	// --watch は --cli 扱いのため、systrayMode は verify/cli のどちらでもないときだけ true。
+	systrayMode := !*verifyMode && !*cliMode
+
+	// --- P5: 単一起動ロック (二重起動防止) ---
+	// 失敗しても既存プロセスには一切触れず、理由をログに出して終了する。
+	// ダイアログ表示はトレイモードのみ (cli/verify は無人実行され得るため、
+	// OK 待ちでブロックせず終了コードを返す)。
+	releaseInstance, err := instance.Acquire(instanceMutexName)
+	if err != nil {
+		if errors.Is(err, instance.ErrAlreadyRunning) {
+			const msg = "GIBA は既に起動しています。二重起動は行いません。"
+			log.Printf("ERROR: %s", msg)
+			if systrayMode {
+				showErrorDialog("GIBA", msg)
+			}
+			os.Exit(1)
+		}
+		log.Fatalf("単一起動ロックの取得に失敗しました: %v", err)
+	}
+	defer releaseInstance()
+
+	// --- P2: 観測ログ (enable_log_file とは独立した固定ファイル) ---
+	obsLog := observe.NewLog(cfg.MetricsLogPath, cfg.MetricsLogMaxKB)
+	observe.SetDefault(obsLog)
+	observe.Eventf("startup mode=%s memory_limit_mb=%d watchdog_interval_s=%d watchdog_ws_limit_mb=%d watchdog_heap_limit_mb=%d metrics_log=%s",
+		modeName(systrayMode, *verifyMode), cfg.MemoryLimitMB, cfg.WatchdogIntervalSeconds,
+		cfg.WatchdogWorkingSetLimitMB, cfg.WatchdogHeapAllocLimitMB, cfg.MetricsLogPath)
+
+	// --- P3: Go のソフトメモリ上限 ---
+	if cfg.MemoryLimitMB > 0 {
+		debug.SetMemoryLimit(int64(cfg.MemoryLimitMB) << 20)
+		log.Printf("Go のソフトメモリ上限を %d MB に設定しました", cfg.MemoryLimitMB)
+	} else {
+		debug.SetMemoryLimit(math.MaxInt64)
+		log.Println("Go のソフトメモリ上限は無効です (memory_limit_mb=0)")
+	}
+
 	// モード分岐
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -76,6 +119,48 @@ func main() {
 		cancel()
 	}()
 
+	// --- P2: メトリクスの定期記録 (10 分間隔) ---
+	go observe.StartMetricsLogger(ctx, obsLog, observe.MetricsLogInterval)
+
+	// --- P3: ウォッチドッグ (60 秒間隔、連続 3 回超過で停止) ---
+	var fatal atomic.Bool
+	appExited := make(chan struct{})
+	watchdog := observe.Watchdog{Cfg: observe.WatchdogConfig{
+		Interval:             time.Duration(cfg.WatchdogIntervalSeconds) * time.Second,
+		WorkingSetLimitBytes: mbToBytes(cfg.WatchdogWorkingSetLimitMB),
+		HeapAllocLimitBytes:  mbToBytes(cfg.WatchdogHeapAllocLimitMB),
+		ConsecutiveOverLimit: observe.WatchdogConsecutiveLimit,
+		Log:                  obsLog,
+	}}
+	go func() {
+		reason := watchdog.Run(ctx)
+		if reason == "" {
+			return // ctx 終了 (通常シャットダウン)
+		}
+		fatal.Store(true)
+		msg := fmt.Sprintf("メモリ上限超過を検知したため GIBA を停止します: %s", reason)
+		log.Printf("CRITICAL: %s", msg)
+		obsLog.Eventf("watchdog_trigger reason=%s", reason)
+		if systrayMode {
+			systray.ReportFatalError(msg)
+		}
+		cancel()
+		if systrayMode {
+			// エラー表示を少し見せてからトレイを終了する。
+			go func() {
+				time.Sleep(1 * time.Second)
+				systray.RequestQuit()
+			}()
+		}
+		select {
+		case <-appExited:
+		case <-time.After(10 * time.Second):
+			log.Println("CRITICAL: 10 秒以内に終了しなかったため強制終了します (exit code 3)")
+			obsLog.Eventf("watchdog_forced_exit")
+			os.Exit(3)
+		}
+	}()
+
 	if *verifyMode {
 		// runVerificationModeの引数を修正: (ctx, cfg, targetTaskName, repair, force)
 		// targetTaskNameは現状フラグがないので空文字
@@ -86,8 +171,35 @@ func main() {
 		log.Println("実行モード: システムトレイ (デフォルト)")
 		runSystrayMode(ctx)
 	}
+	close(appExited)
 
 	log.Println("アプリケーションが正常にシャットダウンしました。")
+	if fatal.Load() {
+		// ウォッチドッグによる停止は異常終了コードで返す (自動再起動はしない)。
+		os.Exit(3)
+	}
+}
+
+// instanceMutexName は単一起動ロックの名前です (Windows の名前付き mutex 名)。
+const instanceMutexName = "GIBA_SingleInstance_v1"
+
+func modeName(systrayMode, verifyMode bool) string {
+	switch {
+	case verifyMode:
+		return "verify"
+	case systrayMode:
+		return "systray"
+	default:
+		return "cli"
+	}
+}
+
+// mbToBytes は MB 指定をバイトに変換します (0 以下は 0 = 無効)。
+func mbToBytes(mb int) uint64 {
+	if mb <= 0 {
+		return 0
+	}
+	return uint64(mb) << 20
 }
 
 func runVerificationMode(ctx context.Context, cfg *config.Config, targetTaskName string, repair bool, force bool) {

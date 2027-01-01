@@ -41,26 +41,49 @@ func ExecuteTask(ctx context.Context, task config.Task, globalNetworkSettings co
 		return
 	}
 
+	// エラー時の再試行バックオフ (P1)。直前に失敗したら 5s → 10s → 20s → 30s と延ばす。
+	// 成功したら 0 に戻す。sleep 中も ctx.Done() を監視する。
+	var retryBackoff time.Duration
+
 	for {
+		// ループ先頭で必ずキャンセルを確認する (P1)。
+		// これが無いと、ctx キャンセル後のエラー continue が無律速の密ループになる。
+		if err := ctx.Err(); err != nil {
+			logger.Printf("コンテキストがキャンセルされたため、タスクを終了します: %v", err)
+			return
+		}
 
 		if err := checkDiskSpace(task.SaveRootDirectory, safetyStopMinDiskGB); err != nil {
 			logger.Printf("CRITICAL: ディスク空き容量のチェックに失敗しました: %v。タスクを一時停止します。", err)
-			if statusCh != nil {
-				statusCh <- AppStatus{TaskName: task.TaskName, State: StateError, Detail: fmt.Sprintf("ディスク容量不足: %v", err), HasError: true}
+			if !sendStatus(ctx, statusCh, AppStatus{TaskName: task.TaskName, State: StateError, Detail: fmt.Sprintf("ディスク容量不足: %v", err), HasError: true}) {
+				logger.Println("シャットダウンシグナルを受信しました。タスクを終了します。")
+				return
+			}
+			retryBackoff = nextBackoff(retryBackoff)
+			if !sleepWithContext(ctx, retryBackoff) {
+				logger.Println("シャットダウンシグナルを受信しました。タスクを終了します。")
+				return
 			}
 			continue
 		}
 
-		if statusCh != nil {
-			statusCh <- AppStatus{TaskName: task.TaskName, State: StateRunning, Detail: fmt.Sprintf("タスク '%s' を実行中...", task.TaskName), IsWatching: isWatchMode}
+		if !sendStatus(ctx, statusCh, AppStatus{TaskName: task.TaskName, State: StateRunning, Detail: fmt.Sprintf("タスク '%s' を実行中...", task.TaskName), IsWatching: isWatchMode}) {
+			logger.Println("シャットダウンシグナルを受信しました。タスクを終了します。")
+			return
 		}
 
 		logger.Println("一次フィルタリングを開始します...")
 		targetThreads, err := primaryFiltering(ctx, task, client, siteAdapter)
 		if err != nil {
 			logger.Printf("ERROR: 一次フィルタリングに失敗しました: %v。次のサイクルで再試行します。", err)
+			retryBackoff = nextBackoff(retryBackoff)
+			if !sleepWithContext(ctx, retryBackoff) {
+				logger.Println("シャットダウンシグナルを受信しました。タスクを終了します。")
+				return
+			}
 			continue
 		}
+		retryBackoff = 0
 
 		if len(targetThreads) == 0 {
 			logger.Println("新しい対象スレッドは見つかりませんでした。")
@@ -96,9 +119,9 @@ func ExecuteTask(ctx context.Context, task config.Task, globalNetworkSettings co
 						logger.Printf("ERROR: スレッド %s のアーカイブに失敗しました: %v", th.ID, result.Error)
 					}
 
-					// 統計情報の更新を送信
-					if statusCh != nil && result.Success {
-						statusCh <- AppStatus{
+					// 統計情報の更新を送信 (ctx キャンセル時は送信せずに戻る)
+					if result.Success {
+						sendStatus(ctx, statusCh, AppStatus{
 							TaskName: task.TaskName,
 							State:    StateRunning,
 							Stats: &SessionStats{
@@ -107,7 +130,7 @@ func ExecuteTask(ctx context.Context, task config.Task, globalNetworkSettings co
 								TotalBytesWritten: result.BytesWritten,
 							},
 							IsWatching: isWatchMode,
-						}
+						})
 					}
 				}(th)
 			}
@@ -129,25 +152,71 @@ func ExecuteTask(ctx context.Context, task config.Task, globalNetworkSettings co
 		nextRun := time.Now().Add(interval)
 		logger.Printf("次のチェックまで %v 待機します... (予定: %s)", interval, nextRun.Format("15:04:05"))
 
-		if statusCh != nil {
-			// NEXT_RUN:Timestamp 形式で通知
-			statusCh <- AppStatus{
-				TaskName:   task.TaskName,
-				State:      StateWatching,
-				Detail:     fmt.Sprintf("NEXT_RUN:%d", nextRun.Unix()),
-				IsWatching: true,
-			}
-		}
-
-		select {
-		case <-ctx.Done():
+		// NEXT_RUN:Timestamp 形式で通知 (ctx キャンセル時は送信せずに終了)
+		if !sendStatus(ctx, statusCh, AppStatus{
+			TaskName:   task.TaskName,
+			State:      StateWatching,
+			Detail:     fmt.Sprintf("NEXT_RUN:%d", nextRun.Unix()),
+			IsWatching: true,
+		}) {
 			logger.Println("シャットダウンシグナルを受信しました。タスクを終了します。")
 			return
-		case <-time.After(interval):
+		}
+
+		if !sleepWithContext(ctx, interval) {
+			logger.Println("シャットダウンシグナルを受信しました。タスクを終了します。")
+			return
 		}
 	}
 
 	logger.Println("タスクを終了します。")
+}
+
+// エラー再試行のバックオフ (P1)。
+const (
+	errorBackoffInitial = 5 * time.Second
+	errorBackoffMax     = 30 * time.Second
+)
+
+// nextBackoff は次のバックオフ時間を返します (5s → 10s → 20s → 30s 上限)。
+func nextBackoff(current time.Duration) time.Duration {
+	if current <= 0 {
+		return errorBackoffInitial
+	}
+	next := current * 2
+	if next > errorBackoffMax {
+		return errorBackoffMax
+	}
+	return next
+}
+
+// sendStatus は ctx を見ながら statusCh へ送信します (P1)。
+// statusCh が nil の場合は何もしない。キャンセルで送信できなかった場合は false。
+func sendStatus(ctx context.Context, statusCh chan<- AppStatus, status AppStatus) bool {
+	if statusCh == nil {
+		return true
+	}
+	select {
+	case statusCh <- status:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// sleepWithContext は d だけ待機し、ctx がキャンセルされたら false を返します。
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func primaryFiltering(ctx context.Context, task config.Task, client *network.Client, siteAdapter adapter.SiteAdapter) ([]model.ThreadInfo, error) {

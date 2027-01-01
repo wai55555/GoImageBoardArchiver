@@ -27,6 +27,8 @@ giba.exe
 debug_icons/
 __debug_bin.exe
 giba_*.log
+giba_metrics.log
+giba_metrics.log.1
 webui_spec.md
 doc/
 giba.exe.*

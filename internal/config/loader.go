@@ -54,6 +54,15 @@ type rawConfig struct {
 	Tasks                    []taskPatch     `json:"tasks"`
 	EnableLogFile            bool            `json:"enable_log_file"`
 	LogFilePath              string          `json:"log_file_path,omitempty"`
+
+	// P2/P3 の新規項目は「未設定 (nil)」と「明示的な 0 / 空文字」を区別するためポインタで受ける。
+	// 例: memory_limit_mb は未設定なら既定 512、明示 0 なら無効。
+	MemoryLimitMB             *int    `json:"memory_limit_mb,omitempty"`
+	WatchdogIntervalSeconds   *int    `json:"watchdog_interval_seconds,omitempty"`
+	WatchdogWorkingSetLimitMB *int    `json:"watchdog_working_set_limit_mb,omitempty"`
+	WatchdogHeapAllocLimitMB  *int    `json:"watchdog_heap_alloc_limit_mb,omitempty"`
+	MetricsLogPath            *string `json:"metrics_log_path,omitempty"`
+	MetricsLogMaxKB           *int    `json:"metrics_log_max_kb,omitempty"`
 }
 
 // LoadAndResolve は、指定されたパスから設定ファイルを読み込み、解析と解決を行います。
@@ -111,6 +120,7 @@ func ParseAndResolve(data []byte) (*Config, error) {
 		LogFilePath:              rawCfg.LogFilePath,
 		Tasks:                    make([]Task, 0, len(rawCfg.Tasks)),
 	}
+	resolveSafetySettings(resolvedConfig, &rawCfg)
 
 	for _, patch := range rawCfg.Tasks {
 		var resolvedTask Task
@@ -166,6 +176,7 @@ func normalizeUndefinedString(s *string) {
 func normalizeUndefinedStrings(raw *rawConfig) {
 	normalizeUndefinedString(&raw.LogFilePath)
 	normalizeUndefinedString(&raw.NotificationWebhookURL)
+	normalizeUndefinedString(raw.MetricsLogPath)
 
 	for i := range raw.Tasks {
 		task := &raw.Tasks[i]
@@ -174,6 +185,41 @@ func normalizeUndefinedStrings(raw *rawConfig) {
 		normalizeUndefinedString(task.TargetBoardURL)
 		normalizeUndefinedString(task.SaveRootDirectory)
 	}
+}
+
+// resolveSafetySettings は P2/P3 の設定項目に既定値を適用します。
+// 手書き config.json を前提に、負値や不正値は既定値へフォールバックします
+// (0 は「その機能を無効化」の明示指定として維持する)。
+func resolveSafetySettings(cfg *Config, raw *rawConfig) {
+	cfg.MemoryLimitMB = nonNegativeOrDefault(raw.MemoryLimitMB, DefaultMemoryLimitMB)
+	cfg.WatchdogIntervalSeconds = positiveOrDefault(raw.WatchdogIntervalSeconds, DefaultWatchdogIntervalSeconds)
+	cfg.WatchdogWorkingSetLimitMB = nonNegativeOrDefault(raw.WatchdogWorkingSetLimitMB, DefaultWatchdogWorkingSetLimitMB)
+	cfg.WatchdogHeapAllocLimitMB = nonNegativeOrDefault(raw.WatchdogHeapAllocLimitMB, DefaultWatchdogHeapAllocLimitMB)
+	cfg.MetricsLogMaxKB = positiveOrDefault(raw.MetricsLogMaxKB, DefaultMetricsLogMaxKB)
+
+	path := DefaultMetricsLogPath
+	if raw.MetricsLogPath != nil {
+		if v := *raw.MetricsLogPath; v != "" {
+			path = v
+		}
+	}
+	cfg.MetricsLogPath = path
+}
+
+// nonNegativeOrDefault は nil または負値のとき既定値を返します (0 はそのまま)。
+func nonNegativeOrDefault(v *int, def int) int {
+	if v == nil || *v < 0 {
+		return def
+	}
+	return *v
+}
+
+// positiveOrDefault は nil または 0 以下のとき既定値を返します。
+func positiveOrDefault(v *int, def int) int {
+	if v == nil || *v <= 0 {
+		return def
+	}
+	return *v
 }
 
 // applyPatch は、patchの非nilフィールドをtargetに上書きします。

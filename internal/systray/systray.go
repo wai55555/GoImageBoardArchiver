@@ -13,6 +13,7 @@ import (
 
 	"GoImageBoardArchiver/internal/config"
 	"GoImageBoardArchiver/internal/core"
+	"GoImageBoardArchiver/internal/observe"
 	"GoImageBoardArchiver/internal/systray/icon"
 	"GoImageBoardArchiver/internal/webui"
 
@@ -214,6 +215,24 @@ func onExit() {
 	log.Println("全てのバックグラウンド処理が完了しました。アプリケーションを終了します。")
 }
 
+// ReportFatalError は致命的なエラー (メモリ上限ウォッチドッグなど) をトレイ表示へ通知します。
+// UI ループがまだ起動していない場合は何もしません (非ブロッキング)。
+func ReportFatalError(detail string) {
+	if statusUpdateChannel == nil {
+		return
+	}
+	select {
+	case statusUpdateChannel <- AppStatus{State: core.StateError, Detail: detail, HasError: true, Fatal: true}:
+	default:
+	}
+}
+
+// RequestQuit はシステムトレイアプリケーションの終了を依頼します。
+// メインループ (systray.Run) が戻り、onExit が実行されます。
+func RequestQuit() {
+	systray.Quit()
+}
+
 // startUIUpdateLoopは、UIの表示を管理するためのメインループです。
 func startUIUpdateLoop() {
 	log.Println("UI更新ループを開始しました。")
@@ -223,6 +242,8 @@ func startUIUpdateLoop() {
 	var nextRunTime time.Time
 	var isWatching bool
 	var animationFrame int
+	var fatalError bool
+	var lastWatchStatusTitle string
 
 	// 各タスクの状態を追跡するためのマップ
 	taskStates := make(map[string]core.AppState)
@@ -230,6 +251,80 @@ func startUIUpdateLoop() {
 	// セッション統計情報（UI側で集計）
 	sessionStats := &core.SessionStats{
 		StartTime: time.Now(),
+	}
+
+	// P4: status 由来のトレイ更新は最小間隔で間引き、同一内容は再適用しない。
+	var lastView trayView
+	var hasApplied bool
+	var lastApplyTime time.Time
+	var pendingView *trayView
+	var throttleTimer *time.Timer
+	var throttleC <-chan time.Time
+
+	applyView := func(v trayView) {
+		if hasApplied && v.equal(lastView) {
+			return
+		}
+		if !hasApplied || v.iconState != lastView.iconState {
+			if iconData := icon.GetIconData(v.iconState); icon.ValidateIconData(iconData) == nil {
+				systray.SetIcon(iconData)
+			}
+		}
+		if !hasApplied || v.tooltip != lastView.tooltip {
+			systray.SetTooltip(v.tooltip)
+		}
+		if !hasApplied || v.stateTitle != lastView.stateTitle {
+			mStatusState.SetTitle(v.stateTitle)
+		}
+		if !hasApplied || v.detailTitle != lastView.detailTitle {
+			mStatusDetail.SetTitle(v.detailTitle)
+		}
+		if !hasApplied || v.sessionTitle != lastView.sessionTitle {
+			mStatusSession.SetTitle(v.sessionTitle)
+		}
+		if !hasApplied || v.watchChecked != lastView.watchChecked {
+			if v.watchChecked {
+				mToggleWatch.Check()
+			} else {
+				mToggleWatch.Uncheck()
+			}
+		}
+		if !hasApplied || v.runDisabled != lastView.runDisabled {
+			if v.runDisabled {
+				mRunOnce.Disable()
+			} else {
+				mRunOnce.Enable()
+			}
+		}
+		if !hasApplied || v.pauseTitle != lastView.pauseTitle {
+			mPauseResume.SetTitle(v.pauseTitle)
+		}
+		lastView = v
+		hasApplied = true
+	}
+
+	applyPendingView := func() {
+		if throttleC != nil {
+			if throttleTimer != nil {
+				throttleTimer.Stop()
+			}
+			throttleC = nil
+		}
+		if pendingView == nil {
+			return
+		}
+		v := *pendingView
+		pendingView = nil
+		applyView(v)
+		lastApplyTime = time.Now()
+	}
+
+	setWatchStatusTitle := func(title string) {
+		if title == lastWatchStatusTitle {
+			return
+		}
+		lastWatchStatusTitle = title
+		mWatchStatus.SetTitle(title)
 	}
 
 	for {
@@ -265,15 +360,19 @@ func startUIUpdateLoop() {
 				// カウントダウン
 				remaining := time.Until(nextRunTime)
 				if remaining > 0 {
-					mWatchStatus.SetTitle(fmt.Sprintf("待機中 (残 %02d:%02d)", int(remaining.Minutes()), int(remaining.Seconds())%60))
+					setWatchStatusTitle(fmt.Sprintf("待機中 (残 %02d:%02d)", int(remaining.Minutes()), int(remaining.Seconds())%60))
 				} else {
-					mWatchStatus.SetTitle("実行準備中...")
+					setWatchStatusTitle("実行準備中...")
 				}
 			} else if isWatching {
-				mWatchStatus.SetTitle("待機中")
+				setWatchStatusTitle("待機中")
 			} else {
-				mWatchStatus.SetTitle("停止中")
+				setWatchStatusTitle("停止中")
 			}
+
+		case <-throttleC:
+			// P4: 間引いていたトレイ更新を適用する。
+			applyPendingView()
 
 		case ctrl := <-uiControlChannel:
 			// コアエンジンからの UI 操作依頼 (メニューは UI ループだけが触る)。
@@ -314,7 +413,13 @@ func startUIUpdateLoop() {
 			if status.TaskName != "" {
 				taskStates[status.TaskName] = status.State
 			}
-			isWatching = status.IsWatching
+			// 致命的エラー (Fatal) だけを「エラー」固定表示にする。
+			// 設定再読込失敗 (HasError のみ) は継続可能なので固定しない。
+			if status.Fatal {
+				fatalError = true
+			} else {
+				isWatching = status.IsWatching
+			}
 
 			// 統計情報の更新（増分加算）
 			if status.Stats != nil {
@@ -331,10 +436,12 @@ func startUIUpdateLoop() {
 				}
 			}
 
-			// --- UIの更新 ---
+			// --- UIの更新 (P4: 最小間隔で間引き、同一内容は再適用しない) ---
 			// isAnyTaskRunning はループの先頭で再計算される
 			var iconState string
-			if isAnyTaskRunning {
+			if fatalError {
+				iconState = "エラー"
+			} else if isAnyTaskRunning {
 				iconState = "実行中"
 			} else if isWatching {
 				iconState = "監視中"
@@ -342,32 +449,38 @@ func startUIUpdateLoop() {
 				iconState = status.State.String()
 			}
 
-			iconData := icon.GetIconData(iconState)
-			if err := icon.ValidateIconData(iconData); err == nil {
-				systray.SetIcon(iconData)
+			view := trayView{
+				iconState:    iconState,
+				tooltip:      fmt.Sprintf("GIBA: %s", iconState),
+				stateTitle:   fmt.Sprintf("状態: %s", iconState),
+				detailTitle:  fmt.Sprintf("詳細: %s", status.Detail),
+				sessionTitle: fmt.Sprintf("セッション: %s", sessionStats.FormatSessionInfo()),
+				watchChecked: isWatching,
+				runDisabled:  isAnyTaskRunning,
 			}
-
-			systray.SetTooltip(fmt.Sprintf("GIBA: %s", iconState))
-			mStatusState.SetTitle(fmt.Sprintf("状態: %s", iconState))
-			mStatusDetail.SetTitle(fmt.Sprintf("詳細: %s", status.Detail))
-			mStatusSession.SetTitle(fmt.Sprintf("セッション: %s", sessionStats.FormatSessionInfo()))
-
-			if status.IsWatching {
-				mToggleWatch.Check()
-			} else {
-				mToggleWatch.Uncheck()
-			}
-
-			if isAnyTaskRunning {
-				mRunOnce.Disable()
-			} else {
-				mRunOnce.Enable()
-			}
-
 			if status.IsPaused {
-				mPauseResume.SetTitle("活動を再開する")
+				view.pauseTitle = "活動を再開する"
 			} else {
-				mPauseResume.SetTitle("すべての活動を一時停止")
+				view.pauseTitle = "すべての活動を一時停止"
+			}
+
+			if ok, wait := shouldApplyTrayUpdate(time.Now(), lastApplyTime, trayMinUpdateInterval); ok {
+				pendingView = nil
+				if throttleC != nil {
+					if throttleTimer != nil {
+						throttleTimer.Stop()
+					}
+					throttleC = nil
+				}
+				applyView(view)
+				lastApplyTime = time.Now()
+			} else {
+				v := view
+				pendingView = &v
+				if throttleC == nil {
+					throttleTimer = time.NewTimer(wait)
+					throttleC = throttleTimer.C
+				}
 			}
 
 		case <-appCtx.Done():
@@ -561,11 +674,13 @@ func (e *coreEngine) handleCommand(cmd string) {
 		e.isWatching = !e.isWatching
 		if e.isWatching {
 			log.Println("監視モードを開始します...")
+			observe.Eventf("watch_start tasks=%d", len(enabledTasks(e.snap.tasks)))
 			e.sendStatus(AppStatus{State: core.StateWatching, Detail: "監視モード有効"})
 			e.restartWatchPending = false
 			e.startWatch()
 		} else {
 			log.Println("監視モードを停止します...")
+			observe.Eventf("watch_stop pending=%d", e.pendingWatch)
 			// 停止後の再開はしない。実行中の監視タスクは cancel で終了し、
 			// 完了通知は handleRunFinished で消費される。
 			e.restartWatchPending = false
@@ -574,6 +689,7 @@ func (e *coreEngine) handleCommand(cmd string) {
 		}
 
 	case "run_once":
+		observe.Eventf("manual_run_request watching=%v", e.isWatching)
 		e.requestManualRun()
 
 	case "toggle_pause":
@@ -619,6 +735,7 @@ func (e *coreEngine) startManualRun() {
 	tasks := enabledTasks(snap.tasks)
 
 	e.sendStatus(AppStatus{State: core.StateRunning, Detail: "手動実行中..."})
+	observe.Eventf("manual_run_start tasks=%d", len(tasks))
 	if len(tasks) == 0 {
 		log.Println("有効なタスクがありません。手動実行を完了します。")
 		e.completeManualRun()
@@ -687,6 +804,7 @@ func (e *coreEngine) completeManualRun() {
 		e.manualCancel()
 		e.manualCancel = nil
 	}
+	observe.Eventf("manual_run_complete")
 	e.sendStatus(AppStatus{State: core.StateIdle, Detail: "手動実行完了"})
 	e.maybeRestartWatch()
 }
@@ -722,6 +840,7 @@ func (e *coreEngine) startWatch() {
 // stopWatch は監視実行をキャンセルします。完了は待ちません (ループを止めないため)。
 func (e *coreEngine) stopWatch() {
 	if e.watchCancel != nil {
+		observe.Eventf("watch_cancel pending=%d", e.pendingWatch)
 		e.watchCancel()
 		e.watchCancel = nil
 	}
@@ -748,12 +867,14 @@ func (e *coreEngine) reloadConfig() {
 	if err != nil {
 		// AGENT.md「Defensive Config Access」: 壊れた設定を読み込んでも、
 		// 実行中のスナップショットは書き換えず、今まで通りの設定で動作を継続する。
+		observe.Eventf("config_reload_error err=%v", err)
 		log.Printf("ERROR: 設定の再読み込みに失敗しました。既存の設定のまま動作を継続します: %v", err)
 		e.sendStatus(AppStatus{State: core.StateIdle, Detail: fmt.Sprintf("設定再読み込み失敗: %v", err), HasError: true, ConfigLoaded: true})
 		return
 	}
 
 	e.snap = runSnapshot{cfg: newCfg, tasks: newCfg.Tasks}
+	observe.Eventf("config_reload_ok tasks=%d", len(newCfg.Tasks))
 	log.Printf("設定を再読み込みしました。タスク数: %d", len(newCfg.Tasks))
 
 	if e.isWatching {
