@@ -69,21 +69,26 @@ func main() {
 	}
 	setupLogger(cfg)
 
+	// --watch は --cli 扱いのため、systrayMode は verify/cli のどちらでもないときだけ true。
+	systrayMode := !*verifyMode && !*cliMode
+
 	// --- P5: 単一起動ロック (二重起動防止) ---
-	// 失敗しても既存プロセスには一切触れず、理由をログ/ダイアログに出して終了する。
+	// 失敗しても既存プロセスには一切触れず、理由をログに出して終了する。
+	// ダイアログ表示はトレイモードのみ (cli/verify は無人実行され得るため、
+	// OK 待ちでブロックせず終了コードを返す)。
 	releaseInstance, err := instance.Acquire(instanceMutexName)
 	if err != nil {
 		if errors.Is(err, instance.ErrAlreadyRunning) {
 			const msg = "GIBA は既に起動しています。二重起動は行いません。"
 			log.Printf("ERROR: %s", msg)
-			showErrorDialog("GIBA", msg)
+			if systrayMode {
+				showErrorDialog("GIBA", msg)
+			}
 			os.Exit(1)
 		}
 		log.Fatalf("単一起動ロックの取得に失敗しました: %v", err)
 	}
 	defer releaseInstance()
-
-	systrayMode := !*verifyMode && !*cliMode
 
 	// --- P2: 観測ログ (enable_log_file とは独立した固定ファイル) ---
 	obsLog := observe.NewLog(cfg.MetricsLogPath, cfg.MetricsLogMaxKB)

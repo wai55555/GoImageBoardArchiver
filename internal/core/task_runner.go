@@ -152,14 +152,15 @@ func ExecuteTask(ctx context.Context, task config.Task, globalNetworkSettings co
 		nextRun := time.Now().Add(interval)
 		logger.Printf("次のチェックまで %v 待機します... (予定: %s)", interval, nextRun.Format("15:04:05"))
 
-		if statusCh != nil {
-			// NEXT_RUN:Timestamp 形式で通知
-			statusCh <- AppStatus{
-				TaskName:   task.TaskName,
-				State:      StateWatching,
-				Detail:     fmt.Sprintf("NEXT_RUN:%d", nextRun.Unix()),
-				IsWatching: true,
-			}
+		// NEXT_RUN:Timestamp 形式で通知 (ctx キャンセル時は送信せずに終了)
+		if !sendStatus(ctx, statusCh, AppStatus{
+			TaskName:   task.TaskName,
+			State:      StateWatching,
+			Detail:     fmt.Sprintf("NEXT_RUN:%d", nextRun.Unix()),
+			IsWatching: true,
+		}) {
+			logger.Println("シャットダウンシグナルを受信しました。タスクを終了します。")
+			return
 		}
 
 		if !sleepWithContext(ctx, interval) {

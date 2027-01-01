@@ -121,6 +121,56 @@ func TestExecuteTaskStopsImmediatelyWhenCancelled(t *testing.T) {
 	}
 }
 
+// TestExecuteTaskNextRunSendUnblocksOnCancel は NEXT_RUN 通知の送信が
+// ctx キャンセルで抜けられること (raw 送信に戻っていないこと) を検証します。
+func TestExecuteTaskNextRunSendUnblocksOnCancel(t *testing.T) {
+	redirectStdout(t)
+
+	// 空のカタログを返す → 対象スレッド 0 件 → 監視モードなので NEXT_RUN 通知へ進む。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(""))
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	task := probeConfigTask(srv.URL + "/b/")
+	task.WatchIntervalMillis = 60000
+	netSettings := config.NetworkSettings{UserAgent: "probe", PerDomainIntervalMillis: map[string]int{"127.0.0.1": 1}}
+
+	// 1 件目 (StateRunning) だけ受け取り、その後は受信しない。
+	// NEXT_RUN 通知は受信者不在でブロックするので、ctx キャンセルで抜けられるはず。
+	statusCh := make(chan AppStatus)
+	firstReceived := make(chan AppStatus, 1)
+	go func() {
+		firstReceived <- <-statusCh
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ExecuteTask(ctx, task, netSettings, 10, true, statusCh)
+	}()
+
+	select {
+	case <-firstReceived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("最初の status が届かなかった")
+	}
+
+	// NEXT_RUN 送信でブロックするまで少し待つ。
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("NEXT_RUN 通知の送信が ctx キャンセルで抜けられなかった")
+	}
+}
+
 // TestExecuteTaskAbortsOnCancelDuringCatalogFetch は、カタログ取得中にキャンセルされたとき、
 // 密ループに入らず速やかに終了し、status 送信数も定数以下であることを検証します。
 func TestExecuteTaskAbortsOnCancelDuringCatalogFetch(t *testing.T) {

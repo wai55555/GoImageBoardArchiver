@@ -222,7 +222,7 @@ func ReportFatalError(detail string) {
 		return
 	}
 	select {
-	case statusUpdateChannel <- AppStatus{State: core.StateError, Detail: detail, HasError: true}:
+	case statusUpdateChannel <- AppStatus{State: core.StateError, Detail: detail, HasError: true, Fatal: true}:
 	default:
 	}
 }
@@ -413,12 +413,12 @@ func startUIUpdateLoop() {
 			if status.TaskName != "" {
 				taskStates[status.TaskName] = status.State
 			}
-			if status.TaskName != "" || !status.HasError {
-				isWatching = status.IsWatching
-			}
-			// ウォッチドッグ等の致命的エラーは以降も表示し続ける。
-			if status.HasError && status.TaskName == "" {
+			// 致命的エラー (Fatal) だけを「エラー」固定表示にする。
+			// 設定再読込失敗 (HasError のみ) は継続可能なので固定しない。
+			if status.Fatal {
 				fatalError = true
+			} else {
+				isWatching = status.IsWatching
 			}
 
 			// 統計情報の更新（増分加算）
